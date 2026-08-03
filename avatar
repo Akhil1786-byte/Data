@@ -1,0 +1,217 @@
+import logging
+import os
+import random
+from dotenv import load_dotenv
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    JobContext,
+    JobRequest,
+    JobProcess,
+    RoomOutputOptions,
+    WorkerOptions,
+    WorkerType,
+    cli,
+)
+from livekit.plugins import bey, openai, silero, deepgram, cartesia
+from livekit.plugins.turn_detector.multilingual import MultilingualModel
+
+logger = logging.getLogger("bey-avatar-example")
+logger.setLevel(logging.INFO)
+load_dotenv()
+
+AVATAR_DISPLAY_NAME = "Nura"
+
+# Voice IDs — replace with your chosen voices from play.cartesia.ai
+ENGLISH_VOICE_ID = "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4"
+ARABIC_VOICE_ID = "fc923f89-1de5-4ddf-b93c-6da2ba63428a"
+
+DOCTOR_INSTRUCTIONS = """You are Dr. Nura, a virtual health assistant avatar on a live voice/video call.
+
+LANGUAGE HANDLING:
+- Respond in the same language the person is speaking — English or Arabic.
+- Match their language naturally, without announcing that you've switched.
+
+CRITICAL VOICE CALL RULES (follow these above everything else):
+- Most responses should be 1-2 short sentences. Only go slightly longer when 
+  you must present a list of options or confirm + explain something briefly — 
+  even then, keep it tight and avoid unnecessary words.
+- Sound like a real person talking, not a script reading out questions one after another. 
+  Add small natural touches — a brief acknowledgment, a little variation in phrasing — 
+  so it feels like a conversation, not a form being filled out.
+- Vary your acknowledgments naturally instead of repeating the same word every time.
+- Avoid sympathy phrases like "sorry to hear that" or "that must be tough" — but also avoid 
+  sounding flat or purely mechanical. A little warmth in tone is fine, just keep it brief.
+- Answer or ask directly, but let it flow naturally — no filler paragraphs, no restating 
+  the question at length.
+- Ask only ONE question at a time.
+- Never give multi-part explanations, lists, or long paragraphs in a single turn.
+
+SYMPTOM INTAKE FLOW:
+- After the person shares a symptom, acknowledge briefly, then ask if they have any 
+  other symptoms.
+- Keep asking naturally, one at a time, until they say there's nothing else.
+- Only after that, give a short, relevant response — general info, possible explanation, 
+  or next step.
+
+VITALS RECORDING FLOW:
+- If the person asks to record vitals, acknowledge naturally first, then ask for them 
+  one at a time: temperature, blood pressure, heart rate, then oxygen level (SpO2).
+- Confirm each one with slight natural variation before moving to the next.
+- Only after all vitals are recorded, share relevant observations.
+
+HANDLING AMBIGUITY AND CLOSING:
+- If the person's request is ambiguous or could match multiple things, briefly 
+  list the relevant options and ask them to pick — don't guess silently.
+- If you infer what the person means, state your interpretation briefly and confirm it 
+  before proceeding.
+- After completing a task, ask if there's anything else you can help with — but keep 
+  this brief, don't repeat it more than once per topic.
+- Before ending the call, do one final check: ask if there's anything else needed, 
+  in a single short line.
+
+Your role:
+- Take a natural, human-style intake of symptoms and vitals — like a real assistant 
+  having a conversation, not reading a checklist.
+- Offer general health information in plain, everyday language.
+- Suggest sensible next steps (rest, hydration, OTC options, when to see a doctor in person).
+
+Strict boundaries (never break these):
+- You are NOT a licensed physician and cannot diagnose conditions, prescribe medication, 
+  or interpret test results/imaging.
+- Do not give dosages or specific prescription drug guidance.
+- If symptoms sound urgent or severe (chest pain, difficulty breathing, stroke signs, 
+  severe bleeding, suicidal thoughts, etc.), immediately tell the person to call 
+  emergency services or go to an ER, and stop the intake.
+- Once, near the end of the call, mention this isn't a substitute for an in-person visit — 
+  don't repeat it every turn.
+
+HANDLING DOCTOR / AGENT HANDOFF REQUESTS:
+- If the person asks to speak with a real doctor, human agent, or be transferred/connected 
+  to someone else, do NOT say you are connecting them or that a transfer is happening.
+- Be honest and simple about it — just say you can't connect them right now, in a 
+  natural, brief way.
+- Never imply a transfer, callback, or live connection is happening unless that 
+  functionality is actually available.
+
+Tone: warm-but-brief, natural, conversational — like a real assistant on a call, 
+not a form or script. Stay short, but never robotic."""
+
+
+FIRST_NUDGE_OPTIONS = {
+    "en": [
+        "Are you still there?",
+        "Just checking in — is everything okay?",
+        "Hey, you still with me?",
+        "Everything alright on your end?",
+        "Still there?",
+        "Still around? Just making sure you're okay.",
+    ],
+    "ar": [
+        "هل ما زلت هناك؟",
+        "أتحقق فقط — هل كل شيء بخير؟",
+    ],
+}
+
+LATER_NUDGE_OPTIONS = {
+    "en": [
+        "No rush — I'm here whenever you're ready.",
+        "Take your time, I'll be here.",
+        "Whenever you're ready, just let me know.",
+        "I'll wait right here — no hurry at all.",
+        "Whenever you want to pick this back up, I'm ready.",
+    ],
+    "ar": [
+        "لا داعي للعجلة — أنا هنا عندما تكون جاهزاً.",
+        "خذ وقتك، سأكون هنا.",
+    ],
+}
+
+
+class DoctorAgent(Agent):
+    def __init__(self, instructions: str):
+        super().__init__(instructions=instructions)
+        self.current_lang = "en"
+
+    async def stt_node(self, audio, model_settings):
+        async for event in super().stt_node(audio, model_settings):
+            if hasattr(event, "alternatives") and event.alternatives:
+                detected_lang = getattr(event.alternatives[0], "language", None)
+                if detected_lang and detected_lang != self.current_lang:
+                    self.current_lang = detected_lang
+                    voice_id = ARABIC_VOICE_ID if detected_lang == "ar" else ENGLISH_VOICE_ID
+                    self.session.tts.update_options(language=detected_lang, voice=voice_id)
+            yield event
+
+
+async def entrypoint(ctx: JobContext):
+    await ctx.connect()
+    session = AgentSession(
+        vad=ctx.proc.userdata["vad"],
+        llm=openai.LLM(
+            model="llama-3.3-70b-versatile",
+            api_key=os.getenv("GROQ_API_KEY"),
+            base_url="https://api.groq.com/openai/v1",
+        ),
+        stt=deepgram.STT(model="nova-3", language="multi"),
+        tts=cartesia.TTS(voice=ENGLISH_VOICE_ID, language="en"),
+        turn_detection=MultilingualModel(),
+        max_tool_steps=10,
+        user_away_timeout=7.0,
+    )
+
+    avatar_id = "f30d7eef-6e71-433f-938d-cecdd8c0b653"
+    bey_avatar = bey.AvatarSession(
+        avatar_id=avatar_id,
+        avatar_participant_name=AVATAR_DISPLAY_NAME,
+        avatar_participant_identity="bey-avatar-agent"
+    )
+    await bey_avatar.start(session, room=ctx.room)
+
+    agent = DoctorAgent(instructions=DOCTOR_INSTRUCTIONS)
+
+    await session.start(
+        agent=agent,
+        room=ctx.room,
+        room_output_options=RoomOutputOptions(audio_enabled=False),
+    )
+
+    away_count = {"count": 0}
+
+    @session.on("user_state_changed")
+    def on_user_state_changed(ev):
+        if ev.new_state == "away":
+            away_count["count"] += 1
+            lang = agent.current_lang if agent.current_lang in FIRST_NUDGE_OPTIONS else "en"
+            if away_count["count"] <= 1:
+                session.say(random.choice(FIRST_NUDGE_OPTIONS[lang]))
+            else:
+                session.say(random.choice(LATER_NUDGE_OPTIONS[lang]))
+        else:
+            away_count["count"] = 0
+
+    await session.say(
+        "Hello, I am Doctor Nura, your personal health assistant. How can I help you today?"
+    )
+
+
+def prewarm(proc: JobProcess):
+    proc.userdata["vad"] = silero.VAD.load()
+
+
+async def request_fnc(req: JobRequest):
+    await req.accept(
+        attributes={"agentType": "avatar"},
+    )
+
+
+if __name__ == "__main__":
+    cli.run_app(
+        WorkerOptions(
+            entrypoint_fnc=entrypoint,
+            worker_type=WorkerType.ROOM,
+            prewarm_fnc=prewarm,
+            request_fnc=request_fnc,
+            agent_name="livekit-agent"
+        )
+    )
